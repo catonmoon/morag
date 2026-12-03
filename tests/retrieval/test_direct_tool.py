@@ -59,6 +59,18 @@ def test_direct_tool_refuses_a_bad_signature(p):
     assert got == {'ok': False, 'tool': 'search', 'error': 'не подтверждено, кто спрашивает'}
 
 
+def test_rerank_off_only_inside_named_documents(p):
+    p._s['direct_tools'] = ['search']
+    calls = []
+    p._rerank = lambda query, cs: calls.append(query) or []   # реранкер, который отсекает всё
+    got = _direct(p, {'query': 'очереди', 'doc_ids': [OPEN_ID], 'rerank': False})
+    assert not calls and {c['doc_id'] for c in got['chunks']} == {OPEN_ID}
+    got = _direct(p, {'query': 'очереди', 'rerank': False})       # без сужения флаг не действует
+    assert calls == ['очереди'] and not got['chunks']
+    got = _direct(p, {'query': 'очереди', 'doc_ids': [OPEN_ID]})  # по умолчанию — с реранком
+    assert len(calls) == 2 and not got['chunks']
+
+
 def test_pipe_answers_direct_tool_without_the_agent(p):
     p._s['direct_tools'] = ['search']
     p._maybe_reload = lambda: None

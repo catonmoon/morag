@@ -1441,7 +1441,10 @@ class Pipeline:
 
         `search`: `query` (обязателен), `limit`, `doc_ids`, `section_ids`, `filters` — как у
         инструмента агента, но идентификаторы только полные (короткие коды ADR-0025 — язык
-        разговора с моделью, здесь её нет).
+        разговора с моделью, здесь её нет). `rerank: false` — без LLM-реранкера, порядок гибридного
+        поиска; действует ТОЛЬКО при сужении `doc_ids`: внутри одной записи реранкер отсекал всё
+        (замер 03.12: «ни один не релевантен» там, где ответ был), а по всему корпусу без него —
+        шум.
         """
         def out(**kw) -> str:
             return json.dumps(kw, ensure_ascii=False, default=str)
@@ -1462,9 +1465,10 @@ class Pipeline:
             logger.warning('[access] direct_tool refused: %s', exc)
             return out(ok=False, tool=name, error='не подтверждено, кто спрашивает')
         logger.info('[direct] tool=%s asker=%s q=%r', name, ctx.asker or '-', query[:100])
+        rerank = not (args.get('rerank') is False and args.get('doc_ids'))
         text, chunks = self._tool_search(
             query, args.get('limit'), args.get('section_ids'), args.get('doc_ids'),
-            filters=args.get('filters'), ctx=ctx, render=False)
+            filters=args.get('filters'), ctx=ctx, render=False, rerank=rerank)
         return out(ok=True, tool=name, text=text, chunks=chunks)
 
     # ── Доступ (ADR-0034) ─────────────────────────────────────────────────────
@@ -1665,9 +1669,11 @@ class Pipeline:
         filters: dict | None = None,
         ctx: RequestContext = OPEN,
         render: bool = True,
+        rerank: bool = True,
     ) -> tuple[str, list[dict]]:
         """`render=False` (прямой вызов, ADR-0036) — без блока `[N] Документ:`: текст несёт только
-        пояснения (фильтры, пустая выдача), а нумерация цитат запроса-агента не трогается."""
+        пояснения (фильтры, пустая выдача), а нумерация цитат запроса-агента не трогается.
+        `rerank=False` — без LLM-реранкера (прямой вызов внутри одной записи)."""
         limit = min(limit or self._s['search_limit'], self._s['search_limit'])
         filters, filter_notes = self._check_filters(filters)
         # scope_active = есть какие-то фильтры от агента → не отрезаем supplementary
@@ -1730,7 +1736,7 @@ class Pipeline:
         # LLM reranker — отфильтровать нерелевантные чанки. ⓘ Отката «на нефильтрованный
         # набор» больше нет: сужение применено в базе, другого набора не существует.
         rerank_in = len(chunks)
-        reranked = self._rerank(query, chunks)
+        reranked = self._rerank(query, chunks) if rerank else chunks
         logger.info(
             '[search] rerank: %d → %d (dropped %d, scoped=%s)',
             rerank_in, len(reranked), rerank_in - len(reranked), bool(allowed_doc_ids),
