@@ -866,6 +866,11 @@ class RetrievalConfig(BaseModel):
     features: RetrievalFeaturesConfig = RetrievalFeaturesConfig()
     prompts: RetrievalPromptsConfig = RetrievalPromptsConfig()
     access: RetrievalAccessConfig = RetrievalAccessConfig()
+    # Прямой вызов инструмента (ADR-0036): запрос с полем `direct_tool: {name, args}` получает
+    # результат инструмента JSON-строкой — без агентского цикла, промпта и модели-агента. Для
+    # внешних агентов, которые сами ведут рассуждение (свой каркас, MCP-сервер поверх движка).
+    # Пусто (умолчание) — поле не читается, поведение прежнее. Имена — как у инструментов агента.
+    direct_tools: list[str] = Field(default_factory=list)
     # Единый список агентских тулов (core + optional). Источник истины для
     # pipeline; legacy-блоки glossary/catalog авто-мигрируются сюда валидатором.
     tools: list[RetrievalToolConfig] = Field(default_factory=list)

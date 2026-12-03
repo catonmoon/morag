@@ -426,6 +426,9 @@ def _resolve_settings(v: 'Pipeline.Valves', cfg: Config | None) -> dict:
         'tools': [t.model_dump() for t in tools_cfg],
 
         # ADR-0034: доступ на ретриве. Секреты — из окружения по имени переменной, не из конфига.
+        # ADR-0036: какие инструменты можно звать напрямую, без агента. Пусто — никакие.
+        'direct_tools': list(getattr(retr, 'direct_tools', []) or []) if retr else [],
+
         'access_enabled': bool(access_cfg.enabled) if access_cfg else False,
         'access_key': os.getenv(access_cfg.key_env, '') if access_cfg and access_cfg.key_env else '',
         'access_owner_url': access_cfg.provider.url if access_cfg else '',
@@ -781,6 +784,12 @@ class Pipeline:
         # 0.1 Hot-reload: если config.yml/overlay изменились на диске — пересобрать
         # настройки/клиенты/тулы без рестарта (правки retrieval.agent применяются сразу).
         self._maybe_reload()
+
+        # 0.2 Прямой вызов инструмента (ADR-0036): без агента, промпта и истории — до проверки
+        # agent LLM, потому что она ему не нужна. Поля нет — ветка не существует.
+        if (body or {}).get('direct_tool') is not None:
+            yield self._direct_tool(body)
+            return
 
         # 0.5 Sanity-check agent LLM. Если конфиг неполный (нет retrieval.agent
         # и Valves пусты) — отвечаем понятным сообщением вместо HTTP-падения.
@@ -1414,6 +1423,50 @@ class Pipeline:
             return ('\n'.join([*notes, '', text]) if notes else text), chunks
         return f'Неизвестный инструмент: {name}', []
 
+    # ── Прямой вызов инструмента (ADR-0036) ───────────────────────────────────
+
+    # Что умеет прямой вызов. Не «любой инструмент агента»: инструменты агента печатают блок
+    # `[N] Документ:` и ведут сквозную нумерацию цитат В СОСТОЯНИИ ЗАПРОСА (`_doc_numbering`), а
+    # оно живёт на общем объекте — прямой вызов, пришедший посреди чужого ответа, сдвинул бы
+    # тому номера ссылок. Поэтому сюда попадает только то, что отдаёт данные без этого состояния.
+    DIRECT_TOOLS = ('search',)
+
+    def _direct_tool(self, body: dict) -> str:
+        """`body['direct_tool'] = {name, args}` → JSON-строка `{ok, tool, text, chunks}`.
+
+        Тот же поиск и тот же `ctx` («кто спрашивает», ADR-0034), что у агента: прямой вызов не
+        видит ничего сверх того, что увидел бы агент этого же человека. Ответ — всегда JSON,
+        включая отказы: вызывающий — программа. `text` — пояснения (снятые фильтры, причина
+        пустой выдачи), `chunks` — найденное как данные, с полными `doc_id`.
+
+        `search`: `query` (обязателен), `limit`, `doc_ids`, `section_ids`, `filters` — как у
+        инструмента агента, но идентификаторы только полные (короткие коды ADR-0025 — язык
+        разговора с моделью, здесь её нет).
+        """
+        def out(**kw) -> str:
+            return json.dumps(kw, ensure_ascii=False, default=str)
+
+        raw = body.get('direct_tool')
+        name = str(raw.get('name') or '') if isinstance(raw, dict) else ''
+        args = raw.get('args') if isinstance(raw, dict) else None
+        if not name or not isinstance(args, dict):
+            return out(ok=False, tool=name, error='direct_tool: нужны name и args')
+        if name not in self.DIRECT_TOOLS or name not in (self._s.get('direct_tools') or []):
+            return out(ok=False, tool=name, error=f'direct_tool: «{name}» не разрешён')
+        query = str(args.get('query') or '').strip()
+        if not query:
+            return out(ok=False, tool=name, error='direct_tool: пустой query')
+        try:
+            ctx = self._request_context(body)
+        except AccessRefused as exc:
+            logger.warning('[access] direct_tool refused: %s', exc)
+            return out(ok=False, tool=name, error='не подтверждено, кто спрашивает')
+        logger.info('[direct] tool=%s asker=%s q=%r', name, ctx.asker or '-', query[:100])
+        text, chunks = self._tool_search(
+            query, args.get('limit'), args.get('section_ids'), args.get('doc_ids'),
+            filters=args.get('filters'), ctx=ctx, render=False)
+        return out(ok=True, tool=name, text=text, chunks=chunks)
+
     # ── Доступ (ADR-0034) ─────────────────────────────────────────────────────
 
     def _request_context(self, body: dict | None) -> RequestContext:
@@ -1611,7 +1664,10 @@ class Pipeline:
         doc_ids: list[str] | None = None,
         filters: dict | None = None,
         ctx: RequestContext = OPEN,
+        render: bool = True,
     ) -> tuple[str, list[dict]]:
+        """`render=False` (прямой вызов, ADR-0036) — без блока `[N] Документ:`: текст несёт только
+        пояснения (фильтры, пустая выдача), а нумерация цитат запроса-агента не трогается."""
         limit = min(limit or self._s['search_limit'], self._s['search_limit'])
         filters, filter_notes = self._check_filters(filters)
         # scope_active = есть какие-то фильтры от агента → не отрезаем supplementary
@@ -1709,7 +1765,7 @@ class Pipeline:
                     i, did, len(dcs), dcs[0].get('source_type'), max(c['score'] for c in dcs),
                 )
 
-        block = self._render_chunks_block(chunks)
+        block = self._render_chunks_block(chunks) if render else ''
         # Агент обязан ВИДЕТЬ, что фильтр применён (и какой): иначе он не отличит «в этой
         # категории про это не говорили» от «не нашлось вообще» — и не поймёт, почему выдача
         # уже, чем ожидал. Замечания о снятых фильтрах — тем же блоком, сверху.
@@ -1719,7 +1775,7 @@ class Pipeline:
         if applied:
             head.append(f'Фильтр: {applied}.')
         if head:
-            block = '\n'.join(head) + '\n\n' + block
+            block = ('\n'.join(head) + '\n\n' + block).rstrip()
         return block, chunks
 
     # ── search filters ────────────────────────────────────────────────────────
